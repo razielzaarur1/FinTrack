@@ -29,6 +29,21 @@ import { formatILS } from '@/lib/formatters';
 import CategoryBadge from '@/components/common/CategoryBadge';
 import CategoryPicker from '@/components/common/CategoryPicker';
 
+// Human-readable summary of the server-side automatic categorization from receipt items
+function describeAutoCategorized(auto) {
+  if (!auto) return null;
+  if (auto.applied && auto.mode === 'split' && Array.isArray(auto.splits)) {
+    const parts = auto.splits.map((sp) => `${sp.category} ₪${Number(sp.amount).toFixed(2)}`).join(' · ');
+    return `🤖 התנועה פוצלה אוטומטית לפי פריטי הקבלה: ${parts}`;
+  }
+  if (auto.applied && auto.mode === 'category') {
+    return `🤖 התנועה סווגה אוטומטית כ-"${auto.category}" לפי פריטי הקבלה`;
+  }
+  if (auto.reason === 'already_split') return 'התנועה כבר מפוצלת, לכן לא בוצע פיצול אוטומטי. ניתן להחיל ידנית למטה.';
+  if (auto.reason === 'amount_mismatch') return 'סכום הקבלה לא תואם לתנועה, לכן לא בוצע פיצול אוטומטי.';
+  return null;
+}
+
 export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceiptsCountChanged }) {
   const { lang, t } = useApp();
   const fileInputRef = useRef(null);
@@ -97,6 +112,7 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
       qty: parseFloat(item.qty) || 1,
       price: parseFloat(item.price) || 0,
       category: item.category || tx?.category || 'סופר ומכולת',
+      suggestedCategory: item.suggestedCategory || null,
     }));
 
     setItems(normalized);
@@ -122,7 +138,12 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
       if (res.error) {
         setStatusMessage({ type: 'error', text: res.error });
       } else {
-        setStatusMessage({ type: 'success', text: 'החשבונית נשמרה ונותחה בהצלחה!' });
+        const autoMsg = describeAutoCategorized(res.data?.autoCategorized);
+        setStatusMessage({ type: 'success', text: autoMsg ? `החשבונית נשמרה ונותחה בהצלחה! ${autoMsg}` : 'החשבונית נשמרה ונותחה בהצלחה!' });
+        if (res.data?.autoCategorized?.applied) {
+          setSplitsSuccess(res.data.autoCategorized.mode === 'split');
+          onSplitsUpdated?.();
+        }
         await loadReceipts();
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('fintrack_tx_updated'));
@@ -148,7 +169,12 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
       if (res.error) {
         setStatusMessage({ type: 'error', text: res.error });
       } else {
-        setStatusMessage({ type: 'success', text: 'החשבונית הדיגיטלית נותחה בהצלחה!' });
+        const autoMsg = describeAutoCategorized(res.data?.autoCategorized);
+        setStatusMessage({ type: 'success', text: autoMsg ? `החשבונית הדיגיטלית נותחה בהצלחה! ${autoMsg}` : 'החשבונית הדיגיטלית נותחה בהצלחה!' });
+        if (res.data?.autoCategorized?.applied) {
+          setSplitsSuccess(res.data.autoCategorized.mode === 'split');
+          onSplitsUpdated?.();
+        }
         setDigitalUrl('');
         await loadReceipts();
         if (typeof window !== 'undefined') {
@@ -210,7 +236,12 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
     try {
       const res = await api.reanalyzeReceipt(receiptId);
       if (res.data?.data) {
-        setStatusMessage({ type: 'success', text: 'החשבונית נותחה מחדש בהצלחה!' });
+        const autoMsg = describeAutoCategorized(res.data?.autoCategorized);
+        setStatusMessage({ type: 'success', text: autoMsg ? `החשבונית נותחה מחדש בהצלחה! ${autoMsg}` : 'החשבונית נותחה מחדש בהצלחה!' });
+        if (res.data?.autoCategorized?.applied) {
+          setSplitsSuccess(res.data.autoCategorized.mode === 'split');
+          onSplitsUpdated?.();
+        }
         await loadReceipts();
       }
     } catch (err) {
@@ -287,11 +318,14 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
         if (item.name) groups[cat].names.push(item.name);
       });
 
-      const splitsPayload = Object.entries(groups).map(([cat, data]) => ({
-        category: cat,
-        amount: parseFloat(data.amount.toFixed(2)),
-        description: data.names.slice(0, 3).join(', ') + (data.names.length > 3 ? '...' : ''),
-      }));
+      const splitsPayload = Object.entries(groups)
+        .map(([cat, data]) => ({
+          category: cat,
+          amount: parseFloat(data.amount.toFixed(2)),
+          description: data.names.slice(0, 3).join(', ') + (data.names.length > 3 ? '...' : ''),
+        }))
+        // Discount-only groups can't be a split; the server scales the rest to the transaction amount
+        .filter((sp) => sp.amount > 0);
 
       const res = await api.applyReceiptSplits(tx.id, splitsPayload);
       if (res.error) {
@@ -751,6 +785,11 @@ export default function ReceiptsTab({ tx, categories, onSplitsUpdated, onReceipt
                           {item.qty > 1 && (
                             <div className="text-[10px] text-dark-text-muted">
                               כמות: {item.qty}
+                            </div>
+                          )}
+                          {item.suggestedCategory && item.suggestedCategory !== item.category && (
+                            <div className="text-[10px] text-amber-400" title="אין קטגוריה מתאימה בעץ - ה-AI ממליץ ליצור אחת">
+                              💡 קטגוריה מומלצת: {item.suggestedCategory}
                             </div>
                           )}
                         </div>

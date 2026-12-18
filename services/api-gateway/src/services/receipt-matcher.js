@@ -1,5 +1,6 @@
 import { pool } from '../db.js';
 import { classifyWithAi } from './ai-classifier.js';
+import { autoCategorizeTransactionFromReceipt } from './receipt-categorizer.js';
 
 const DEFAULT_USER_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -146,9 +147,9 @@ export async function matchAndLinkReceipt(receiptId, client = pool) {
              SET category = $1,
                  merchant_name = COALESCE(NULLIF($2, ''), merchant_name)
              WHERE id = $3`,
-            [aiResult.category, aiResult.cleanMerchant || null, matchedTx.id]
+            [aiResult.subCategory || aiResult.category, aiResult.cleanMerchant || null, matchedTx.id]
           );
-          matchedTx.category = aiResult.category;
+          matchedTx.category = aiResult.subCategory || aiResult.category;
           if (aiResult.cleanMerchant) matchedTx.merchantName = aiResult.cleanMerchant;
         }
       } catch (err) {
@@ -254,13 +255,16 @@ export async function matchPendingReceiptsForTransaction(transaction, client = p
                SET category = $1,
                    merchant_name = COALESCE(NULLIF($2, ''), merchant_name)
                WHERE id = $3`,
-              [aiResult.category, aiResult.cleanMerchant || null, transaction.id]
+              [aiResult.subCategory || aiResult.category, aiResult.cleanMerchant || null, transaction.id]
             );
           }
         } catch (aiErr) {
           console.warn('[ReceiptMatcher] AI refinement on pending receipt link error:', aiErr.message);
         }
       }
+
+      // Split / categorize by receipt line items
+      const autoCategorized = await autoCategorizeTransactionFromReceipt(transaction.id, ext, { client });
 
       return {
         linked: true,
@@ -272,6 +276,7 @@ export async function matchPendingReceiptsForTransaction(transaction, client = p
           sourceUrl: r.source_url,
           itemsCount: items.length,
         },
+        autoCategorized,
       };
     }
 
