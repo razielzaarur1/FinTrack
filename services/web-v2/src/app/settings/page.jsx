@@ -141,6 +141,7 @@ export default function SettingsPage() {
   const [categoryTab, setCategoryTab] = useState('expense'); // 'expense' | 'income'
   const [activeSettingsTab, setActiveSettingsTab] = useState('general');
   const [skipDeepAiAnalysis, setSkipDeepAiAnalysis] = useState(false);
+  const [autoSplitReceipts, setAutoSplitReceipts] = useState(true);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -249,6 +250,7 @@ export default function SettingsPage() {
         if (s.geminiApiKey) setGeminiApiKey(s.geminiApiKey);
         if (s.enableAiAnalysis !== undefined) setEnableAiAnalysis(s.enableAiAnalysis);
         if (s.skipDeepAiAnalysis !== undefined) setSkipDeepAiAnalysis(Boolean(s.skipDeepAiAnalysis));
+        if (s.autoSplitReceipts !== undefined) setAutoSplitReceipts(s.autoSplitReceipts !== false);
       }
       await checkBotStatus();
       await fetchDetectedCcMerchants();
@@ -446,6 +448,7 @@ export default function SettingsPage() {
         anomalyMinAmount: Math.max(50, parseInt(anomalyMinAmount, 10) || 300),
         notifyMaxAgeDays: Math.max(1, parseInt(notifyMaxAgeDays, 10) || 7),
         skipDeepAiAnalysis: overrides.skipDeepAiAnalysis !== undefined ? overrides.skipDeepAiAnalysis : skipDeepAiAnalysis,
+        autoSplitReceipts: overrides.autoSplitReceipts !== undefined ? overrides.autoSplitReceipts : autoSplitReceipts,
         flagLowCcBillings,
         ccBillingMinThreshold: Math.max(0, parseInt(ccBillingMinThreshold, 10) || 500),
         ccBillingLookbackDays: Math.max(1, parseInt(ccBillingLookbackDays, 10) || 60),
@@ -2679,6 +2682,38 @@ export default function SettingsPage() {
                 עסקאות ישנות יותר מטווח זה יסומנו אוטומטית כנקראו ולא יישלחו לטלגרם (ברירת מחדל: 7 ימים).
               </span>
             </div>
+
+          {/* Auto split transaction by receipt line-item categories */}
+          <div className="col-span-full p-4 rounded-xl border border-dark-border light:border-light-border bg-dark-surface light:bg-light-surface flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-dark-text light:text-light-text flex items-center gap-1.5">
+                <span>{lang === 'he' ? 'פיצול אוטומטי של תנועה לפי פריטי הקבלה' : 'Auto-split transactions by receipt items'}</span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-brand-primary/10 text-brand-primary border border-brand-primary/20">AI</span>
+              </div>
+              <div className="text-[11px] text-dark-text-muted light:text-light-text-muted">
+                {lang === 'he'
+                  ? 'כשמצרפים קבלה, ה-AI מסווג כל פריט (למשל חיתולים לתינוקות, מוצר חשמל לאלקטרוניקה) ומפצל את התנועה לפי הקטגוריות. תנועה שכבר מפוצלת לא תשתנה.'
+                  : 'When a receipt is attached, AI categorizes each item and splits the transaction by category. Already split transactions are left as is.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !autoSplitReceipts;
+                setAutoSplitReceipts(next);
+                handleSaveTelegramSettings({ autoSplitReceipts: next });
+              }}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                autoSplitReceipts ? 'bg-brand-primary' : 'bg-slate-600'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs ring-0 transition duration-200 ease-in-out ${
+                  autoSplitReceipts ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
 
           {/* Skip Deep AI Line Item Extraction Toggle */}
           <div className="col-span-full p-4 rounded-xl border border-dark-border light:border-light-border bg-dark-surface light:bg-light-surface flex items-center justify-between gap-4">

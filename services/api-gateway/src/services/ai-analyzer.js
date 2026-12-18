@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { pool } from '../db.js';
+import { loadCategoryTree, formatTreeForPrompt, normalizeReceiptItems } from './receipt-categorizer.js';
 
 const DEFAULT_USER_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -187,6 +188,44 @@ export async function testGeminiApiKey(keyToTest) {
   };
 }
 
+
+/**
+ * Builds the category section + item classification guidance for receipt prompts.
+ * Uses the user's live category tree (parents + subcategories).
+ */
+async function buildReceiptCategoryContext() {
+  let tree = null;
+  try {
+    tree = await loadCategoryTree();
+  } catch (err) {
+    console.warn('[AI-Analyzer] Could not load category tree:', err.message);
+  }
+  const catalog = tree && tree.roots.length > 0
+    ? formatTreeForPrompt(tree)
+    : (await getAvailableCategories()).map((name) => ({ category: name, subCategories: [] }));
+
+  const promptSection = `עץ הקטגוריות של המשתמש (קטגוריית אב ותתי-קטגוריות). חובה לבחור לכל פריט שם שמופיע בעץ בלבד:
+${JSON.stringify(catalog, null, 2)}
+
+סיווג פריטים - זה החלק החשוב ביותר! כל פריט בקבלה מסווג בנפרד לפי מהות המוצר עצמו, לא לפי סוג החנות:
+- category: השם המדויק של תת-הקטגוריה הספציפית ביותר שמתאימה למוצר. אם לקטגוריית האב אין תת-קטגוריה מתאימה, החזר את שם קטגוריית האב.
+- parentCategory: שם קטגוריית האב של הקטגוריה שבחרת.
+- דוגמאות לחשיבה: חיתולים, מגבונים, מטרנה/תמ"ל, בקבוקי האכלה ומוצצים -> תינוקות/ילדים. מוצרי חשמל (מיקרוגל, קומקום, מייבש שיער, מטען, אוזניות, נורות) -> מוצרי חשמל/אלקטרוניקה. חומרי ניקוי, נייר טואלט, שקיות אשפה -> משק בית/ניקיון. שמפו, דאודורנט, תרופות, ויטמינים -> פארם/בריאות/טיפוח. מזון ומשקאות -> סופר/מזון. אוכל לחיות -> חיות מחמד. ביגוד והנעלה -> ביגוד. צעצועים -> ילדים/צעצועים. אלכוהול וסיגריות -> בהתאם לעץ.
+- גם בקבלה מהסופר, מוצר שאינו מזון (למשל חיתולים או סוללות) מקבל את הקטגוריה של המוצר ולא "סופר".
+- suggestedCategory: אם אין בעץ שום קטגוריה שמתאימה באמת למוצר (למשל אין קטגוריית תינוקות ויש חיתולים), בחר בקטגוריה הקרובה ביותר מהעץ ב-category, וכתוב כאן שם קטגוריה חדשה מומלצת. אחרת null.
+- price: סכום השורה בפועל אחרי הנחות שמופיעות על אותה שורה. הנחה כללית על כל הקבלה (מבצע סל, הנחת מועדון) החזר כפריט נפרד עם price שלילי ו-category null.`;
+
+  return { tree, promptSection };
+}
+
+function postProcessExtracted(parsed, tree) {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  if (Array.isArray(parsed.items)) {
+    parsed.items = normalizeReceiptItems(parsed.items, tree);
+  }
+  return parsed;
+}
+
 /**
  * Analyze an image or PDF buffer using Gemini with automatic model discovery
  */
@@ -201,14 +240,13 @@ export async function analyzeReceiptFile(fileBuffer, mimeType, originalName = ''
     };
   }
 
-  const categories = await getAvailableCategories();
+  const { tree, promptSection } = await buildReceiptCategoryContext();
 
   const prompt = `
 אתה מנתח חשבוניות וקבלות מומחה עבור אפליקציית ניהול פיננסי אישי (FinTrack).
 נתח את תמונת החשבונית/הקבלה המצורפת וחלץ את כל המידע האפשרי במבנה JSON מדויק.
 
-הנה רשימת הקטגוריות הקיימות במערכת של המשתמש:
-${JSON.stringify(categories)}
+${promptSection}
 
 הוראות:
 1. vendor: שם בית העסק בעברית/אנגלית כפי שמופיע בחשבונית.
@@ -220,8 +258,8 @@ ${JSON.stringify(categories)}
 7. items: מערך של כל הפריטים/השורות בחשבונית. לכל פריט:
    - name: שם המוצר/הפריט
    - qty: כמות (מספר, ברירת מחדל 1)
-   - price: סכום כולל לפריט זה (כמות * מחיר יחידה, כמספר)
-   - category: הקטגוריה המתאימה ביותר לפריט מתוך רשימת הקטגוריות שסופקה למעלה. אם לא ברור, בחר 'סופר ומכולת' לקניות מזון או 'עושים קניות'.
+   - price: סכום כולל לפריט זה (כמות * מחיר יחידה, אחרי הנחת שורה, כמספר)
+   - category, parentCategory, suggestedCategory: לפי הנחיות סיווג הפריטים למעלה.
 8. confidence: מספר בין 0.0 ל-1.0 המעיד על רמת הביטחון בקריאת החשבונית.
 
 החזר אך ורק JSON תקין במבנה הבא:
@@ -238,7 +276,9 @@ ${JSON.stringify(categories)}
       "name": "חלב 3%",
       "qty": 2,
       "price": 14.20,
-      "category": "סופר ומכולת"
+      "category": "שם תת-קטגוריה מהעץ",
+      "parentCategory": "שם קטגוריית האב",
+      "suggestedCategory": null
     }
   ]
 }
@@ -262,7 +302,7 @@ ${JSON.stringify(categories)}
     } else if (cleanJson.startsWith('```')) {
       cleanJson = cleanJson.replace(/^```\s*/, '').replace(/\s*```$/, '');
     }
-    const parsed = JSON.parse(cleanJson);
+    const parsed = postProcessExtracted(JSON.parse(cleanJson), tree);
 
     return {
       ai_analyzed: true,
@@ -337,7 +377,7 @@ export async function analyzeReceiptUrl(url) {
     .replace(/\s+/g, ' ')
     .slice(0, 50000); // keep first 50k chars which is plenty for receipt tables
 
-  const categories = await getAvailableCategories();
+  const { tree, promptSection } = await buildReceiptCategoryContext();
 
   const prompt = `
 אתה מנתח חשבוניות וקבלות דיגיטליות מומחה עבור אפליקציית FinTrack.
@@ -349,16 +389,15 @@ URL מקור: ${url}
 ${cleanHtml}
 """
 
-הנה רשימת הקטגוריות הקיימות במערכת של המשתמש:
-${JSON.stringify(categories)}
+${promptSection}
 
 הוראות:
 1. זהה את בית העסק (vendor), סכום כולל (total כמספר), תאריך (YYYY-MM-DD), מספר חשבונית (invoice_number), מע"מ (tax_amount).
 2. חלץ את כל שורות הפריטים שנרכשו (items). לכל פריט:
    - name: שם המוצר בעברית
    - qty: כמות (מספר)
-   - price: סכום השורה (כמספר)
-   - category: הקטגוריה המתאימה ביותר מרשימת הקטגוריות (למשל 'סופר ומכולת' לפירות, ירקות ומזון, 'אלקטרוניקה' למוצרי חשמל, 'משק בית' לחומרי ניקוי וכו').
+   - price: סכום השורה (כמספר, אחרי הנחת שורה)
+   - category, parentCategory, suggestedCategory: לפי הנחיות סיווג הפריטים למעלה.
 3. confidence: מספר בין 0 ל-1.
 
 החזר אך ורק JSON תקין במבנה:
@@ -375,7 +414,9 @@ ${JSON.stringify(categories)}
       "name": "שם פריט",
       "qty": 1,
       "price": 25.00,
-      "category": "סופר ומכולת"
+      "category": "שם תת-קטגוריה מהעץ",
+      "parentCategory": "שם קטגוריית האב",
+      "suggestedCategory": null
     }
   ]
 }
@@ -392,7 +433,7 @@ ${JSON.stringify(categories)}
     } else if (cleanJson.startsWith('```')) {
       cleanJson = cleanJson.replace(/^```\s*/, '').replace(/\s*```$/, '');
     }
-    const parsed = JSON.parse(cleanJson);
+    const parsed = postProcessExtracted(JSON.parse(cleanJson), tree);
 
     return {
       ai_analyzed: true,

@@ -10,6 +10,7 @@ import {
   testGeminiApiKey 
 } from '../services/ai-analyzer.js';
 import { matchAndLinkReceipt } from '../services/receipt-matcher.js';
+import { autoCategorizeTransactionFromReceipt, buildSplitsFromItems } from '../services/receipt-categorizer.js';
 import { signTmaToken } from '../crypto.js';
 
 const DEFAULT_USER_ID = '00000000-0000-0000-0000-000000000001';
@@ -306,6 +307,13 @@ export default async function receiptsRoutes(fastify, options) {
 
         // Run matcher to find an existing transaction
         const matchResult = await matchAndLinkReceipt(savedReceipt.id, pool);
+        let autoCategorized = null;
+        if (matchResult.matched && matchResult.transaction?.id && !matchResult.alreadyLinked) {
+          autoCategorized = await autoCategorizeTransactionFromReceipt(
+            matchResult.transaction.id,
+            savedReceipt.extracted_data
+          );
+        }
 
         let tmaReceiptUrl = null;
         const tmaBaseUrl = (settings.telegram?.tmaBaseUrl || process.env.TMA_BASE_URL || '').trim();
@@ -321,6 +329,7 @@ export default async function receiptsRoutes(fastify, options) {
           transaction: matchResult.transaction || null,
           tmaReceiptUrl,
           extractedData: aiResult.extracted_data || {},
+          autoCategorized,
         });
       } else {
         // JSON payload with URL
@@ -361,6 +370,13 @@ export default async function receiptsRoutes(fastify, options) {
 
         const savedReceipt = insertRes.rows[0];
         const matchResult = await matchAndLinkReceipt(savedReceipt.id, pool);
+        let autoCategorized = null;
+        if (matchResult.matched && matchResult.transaction?.id && !matchResult.alreadyLinked) {
+          autoCategorized = await autoCategorizeTransactionFromReceipt(
+            matchResult.transaction.id,
+            savedReceipt.extracted_data
+          );
+        }
 
         let tmaReceiptUrl = null;
         const tmaBaseUrl = (settings.telegram?.tmaBaseUrl || process.env.TMA_BASE_URL || '').trim();
@@ -376,6 +392,7 @@ export default async function receiptsRoutes(fastify, options) {
           transaction: matchResult.transaction || null,
           tmaReceiptUrl,
           extractedData: aiResult.extracted_data || {},
+          autoCategorized,
         });
       }
     } catch (err) {
@@ -502,6 +519,11 @@ export default async function receiptsRoutes(fastify, options) {
       const savedReceipt = insertRes.rows[0];
       const vData = await computeReceiptVerification(txData, savedReceipt);
 
+      // Auto-categorize / split the transaction by the receipt's line items
+      const autoCategorized = vData.verification?.isAmountMismatch
+        ? { applied: false, reason: 'amount_mismatch' }
+        : await autoCategorizeTransactionFromReceipt(id, savedReceipt.extracted_data);
+
       return reply.code(201).send({
         success: true,
         data: {
@@ -509,6 +531,7 @@ export default async function receiptsRoutes(fastify, options) {
           ...vData,
         },
         aiMessage: aiResult.message || null,
+        autoCategorized,
       });
     } catch (err) {
       fastify.log.error(err, 'Failed to insert receipt record in DB');
@@ -576,6 +599,11 @@ export default async function receiptsRoutes(fastify, options) {
       const savedReceipt = insertRes.rows[0];
       const vData = await computeReceiptVerification(txData, savedReceipt);
 
+      // Auto-categorize / split the transaction by the receipt's line items
+      const autoCategorized = vData.verification?.isAmountMismatch
+        ? { applied: false, reason: 'amount_mismatch' }
+        : await autoCategorizeTransactionFromReceipt(id, savedReceipt.extracted_data);
+
       return reply.code(201).send({
         success: true,
         data: {
@@ -583,6 +611,7 @@ export default async function receiptsRoutes(fastify, options) {
           ...vData,
         },
         aiMessage: aiResult.message || null,
+        autoCategorized,
       });
     } catch (err) {
       fastify.log.error(err, 'Failed to save URL receipt in DB');
@@ -750,12 +779,17 @@ export default async function receiptsRoutes(fastify, options) {
       const savedReceipt = updated.rows[0];
       const vData = await computeReceiptVerification(txData, savedReceipt);
 
+      const autoCategorized = savedReceipt.transaction_id && !vData.verification?.isAmountMismatch
+        ? await autoCategorizeTransactionFromReceipt(savedReceipt.transaction_id, savedReceipt.extracted_data)
+        : null;
+
       return reply.send({ 
         success: true, 
         data: {
           ...savedReceipt,
           ...vData,
-        }
+        },
+        autoCategorized,
       });
     } catch (err) {
       fastify.log.error(err, 'Failed to reanalyze receipt');
@@ -791,15 +825,25 @@ export default async function receiptsRoutes(fastify, options) {
         return reply.code(404).send({ error: 'Transaction not found' });
       }
 
+      // Scale receipt amounts to the bank transaction amount so splits always balance
+      // (receipt-level discounts, rounding), and keep the transaction's sign (expenses are negative).
+      const rawTxAmount = parseFloat(txRes.rows[0].amount);
+      const scaled = buildSplitsFromItems(
+        splits.map((sp) => ({ price: sp.amount, category: sp.category, name: sp.description || '' })),
+        Math.abs(rawTxAmount)
+      );
+      const descByCat = new Map(splits.map((sp) => [sp.category, sp.description || null]));
+      const sign = rawTxAmount < 0 ? -1 : 1;
+
       // Delete existing splits for this transaction
       await client.query('DELETE FROM transaction_splits WHERE transaction_id = $1', [id]);
 
       // Insert new splits
-      for (const split of splits) {
+      for (const split of scaled) {
         await client.query(
           `INSERT INTO transaction_splits (transaction_id, amount, category, description)
            VALUES ($1, $2, $3, $4)`,
-          [id, split.amount, split.category, split.description || null]
+          [id, sign * split.amount, split.category, descByCat.get(split.category) || null]
         );
       }
 
